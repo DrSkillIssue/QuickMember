@@ -35,6 +35,8 @@ public class ObjectReader : DbDataReader
     private bool _active = true;
     private readonly TypeAccessor _accessor;
     private readonly string[] _memberNames;
+    private readonly string[][] _paths;
+    private readonly TypeAccessor[][] _pathAccessors;
 
     private readonly Type[] _effectiveTypes;
     private readonly bool[] _allowNull;
@@ -54,7 +56,9 @@ public class ObjectReader : DbDataReader
     /// <typeparam name="T">The type of objects in the sequence.</typeparam>
     /// <param name="source">The sequence of objects to expose as rows.</param>
     /// <param name="members">
-    /// The member names to include as columns. If empty, all public properties and fields are included.
+    /// The member names to include as columns. A dotted name such as <c>Address.City</c> reads a nested member; a
+    /// <c>null</c> value along the path reads as <see cref="DBNull.Value"/>. If empty, all public properties and
+    /// fields are included.
     /// </param>
     /// <returns>A new <see cref="ObjectReader"/> positioned before the first row.</returns>
     public static ObjectReader Create<T>(IEnumerable<T> source, params string[] members)
@@ -124,13 +128,13 @@ public class ObjectReader : DbDataReader
             {
                 Type memberType = null;
                 bool isNullable = true;
-                if (memberLookup.TryGetValue(members[j], out Member found) && found != null)
+                Type tmp = ResolvePathType(memberLookup, members[j], out bool pathCanBeNull);
+                if (tmp != null)
                 {
-                    Type tmp = found.Type;
                     if (tmp.IsValueType)
                     {
                         memberType = Nullable.GetUnderlyingType(tmp) ?? tmp;
-                        isNullable = memberType != tmp; // true if was Nullable<T>
+                        isNullable = pathCanBeNull || memberType != tmp; // true if was Nullable<T>
                     }
                     else
                     {
@@ -163,6 +167,14 @@ public class ObjectReader : DbDataReader
 
         // we own the array when allMembers — skip the defensive copy
         _memberNames = allMembers ? members : (string[])members.Clone();
+        _paths = new string[_memberNames.Length][];
+        _pathAccessors = new TypeAccessor[_memberNames.Length][];
+        for (int j = 0; j < _memberNames.Length; j++)
+        {
+            string[] path = _memberNames[j].Split('.');
+            _paths[j] = path;
+            _pathAccessors[j] = ResolvePathAccessors(type, path);
+        }
 
         IEnumerator enumerator = source.GetEnumerator();
         _source = enumerator;
@@ -177,6 +189,62 @@ public class ObjectReader : DbDataReader
     private static readonly object s_boxedFalse = false;
     private static readonly object s_boxedTrue = true;
     private static readonly object s_boxedMinusOne = -1;
+
+    // Reads column ordinal's member path from the current row; null when a member along the path is null.
+    private object Read(int ordinal)
+    {
+        string[] path = _paths[ordinal];
+        TypeAccessor[] accessors = _pathAccessors[ordinal];
+        object value = _current;
+        for (int i = 0; i < path.Length; i++)
+        {
+            if (value == null) return null;
+            value = (accessors[i] ?? TypeAccessor.Create(value.GetType()))[value, path[i]];
+        }
+        return value;
+    }
+
+    // The accessor for each path segment: the declared type of the member before it, or null to resolve from the
+    // runtime value when the declared member is unknown.
+    private static TypeAccessor[] ResolvePathAccessors(Type type, string[] path)
+    {
+        var accessors = new TypeAccessor[path.Length];
+        accessors[0] = TypeAccessor.Create(type);
+        for (int i = 1; i < path.Length; i++)
+        {
+            Member member = FindMember(accessors[i - 1], path[i - 1]);
+            accessors[i] = member == null ? null : TypeAccessor.Create(Nullable.GetUnderlyingType(member.Type) ?? member.Type);
+        }
+        return accessors;
+    }
+
+    // The declared type of a member path, or null when a segment is unknown. pathCanBeNull is true when a member
+    // before the last one can hold null.
+    private static Type ResolvePathType(Dictionary<string, Member> topLevel, string name, out bool pathCanBeNull)
+    {
+        pathCanBeNull = false;
+        string[] path = name.Split('.');
+        if (!topLevel.TryGetValue(path[0], out Member member) || member == null) return null;
+        for (int i = 1; i < path.Length; i++)
+        {
+            Type parent = member.Type;
+            if (!parent.IsValueType || Nullable.GetUnderlyingType(parent) != null) pathCanBeNull = true;
+            member = FindMember(TypeAccessor.Create(Nullable.GetUnderlyingType(parent) ?? parent), path[i]);
+            if (member == null) return null;
+        }
+        return member.Type;
+    }
+
+    private static Member FindMember(TypeAccessor accessor, string name)
+    {
+        if (!accessor.GetMembersSupported) return null;
+        MemberSet members = accessor.GetMembers();
+        for (int i = 0; i < members.Count; i++)
+        {
+            if (members[i].Name == name) return members[i];
+        }
+        return null;
+    }
 
     public override DataTable GetSchemaTable()
     {
@@ -273,17 +341,17 @@ public class ObjectReader : DbDataReader
 
     public override bool GetBoolean(int ordinal)
     {
-        return (bool)_accessor[_current, _memberNames[ordinal]];
+        return (bool)Read(ordinal);
     }
 
     public override byte GetByte(int ordinal)
     {
-        return (byte)_accessor[_current, _memberNames[ordinal]];
+        return (byte)Read(ordinal);
     }
 
     public override long GetBytes(int ordinal, long dataOffset, byte[] buffer, int bufferOffset, int length)
     {
-        byte[] s = (byte[])_accessor[_current, _memberNames[ordinal]];
+        byte[] s = (byte[])Read(ordinal);
         int available = s.Length - (int)dataOffset;
         if (available <= 0) return 0;
 
@@ -298,12 +366,12 @@ public class ObjectReader : DbDataReader
 
     public override char GetChar(int ordinal)
     {
-        return (char)_accessor[_current, _memberNames[ordinal]];
+        return (char)Read(ordinal);
     }
 
     public override long GetChars(int ordinal, long dataOffset, char[] buffer, int bufferOffset, int length)
     {
-        string s = (string)_accessor[_current, _memberNames[ordinal]];
+        string s = (string)Read(ordinal);
         int available = s.Length - (int)dataOffset;
         if (available <= 0) return 0;
 
@@ -328,17 +396,17 @@ public class ObjectReader : DbDataReader
 
     public override DateTime GetDateTime(int ordinal)
     {
-        return (DateTime)_accessor[_current, _memberNames[ordinal]];
+        return (DateTime)Read(ordinal);
     }
 
     public override decimal GetDecimal(int ordinal)
     {
-        return (decimal)_accessor[_current, _memberNames[ordinal]];
+        return (decimal)Read(ordinal);
     }
 
     public override double GetDouble(int ordinal)
     {
-        return (double)_accessor[_current, _memberNames[ordinal]];
+        return (double)Read(ordinal);
     }
 
     public override Type GetFieldType(int ordinal)
@@ -348,27 +416,27 @@ public class ObjectReader : DbDataReader
 
     public override float GetFloat(int ordinal)
     {
-        return (float)_accessor[_current, _memberNames[ordinal]];
+        return (float)Read(ordinal);
     }
 
     public override Guid GetGuid(int ordinal)
     {
-        return (Guid)_accessor[_current, _memberNames[ordinal]];
+        return (Guid)Read(ordinal);
     }
 
     public override short GetInt16(int ordinal)
     {
-        return (short)_accessor[_current, _memberNames[ordinal]];
+        return (short)Read(ordinal);
     }
 
     public override int GetInt32(int ordinal)
     {
-        return (int)_accessor[_current, _memberNames[ordinal]];
+        return (int)Read(ordinal);
     }
 
     public override long GetInt64(int ordinal)
     {
-        return (long)_accessor[_current, _memberNames[ordinal]];
+        return (long)Read(ordinal);
     }
 
     public override string GetName(int ordinal)
@@ -396,32 +464,26 @@ public class ObjectReader : DbDataReader
 
     public override string GetString(int ordinal)
     {
-        return (string)_accessor[_current, _memberNames[ordinal]];
+        return (string)Read(ordinal);
     }
 
     public override object GetValue(int ordinal)
     {
-        return _accessor[_current, _memberNames[ordinal]] ?? DBNull.Value;
+        return Read(ordinal) ?? DBNull.Value;
     }
 
     public override IEnumerator GetEnumerator() => new DbEnumerator(this);
 
     public override int GetValues(object[] values)
     {
-        // duplicate the key fields on the stack
-        var members = _memberNames;
-        var current = _current;
-        TypeAccessor accessor = _accessor;
-        DBNull dbNull = DBNull.Value;
-
-        int count = Math.Min(values.Length, members.Length);
-        for (int i = 0; i < count; i++) values[i] = accessor[current, members[i]] ?? dbNull;
+        int count = Math.Min(values.Length, _memberNames.Length);
+        for (int i = 0; i < count; i++) values[i] = Read(i) ?? DBNull.Value;
         return count;
     }
 
     public override bool IsDBNull(int ordinal)
     {
-        return _accessor[_current, _memberNames[ordinal]] == null;
+        return Read(ordinal) == null;
     }
 
     /// <summary>
@@ -431,7 +493,11 @@ public class ObjectReader : DbDataReader
     /// <param name="name">The member name.</param>
     public override object this[string name]
     {
-        get { return _accessor[_current, name] ?? DBNull.Value; }
+        get
+        {
+            int ordinal = GetOrdinal(name);
+            return (ordinal >= 0 ? Read(ordinal) : _accessor[_current, name]) ?? DBNull.Value;
+        }
     }
 
     /// <summary>
@@ -441,6 +507,6 @@ public class ObjectReader : DbDataReader
     /// <param name="ordinal">The zero-based column ordinal.</param>
     public override object this[int ordinal]
     {
-        get { return _accessor[_current, _memberNames[ordinal]] ?? DBNull.Value; }
+        get { return Read(ordinal) ?? DBNull.Value; }
     }
 }
